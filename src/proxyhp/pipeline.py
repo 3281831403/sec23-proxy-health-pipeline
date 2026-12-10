@@ -2,6 +2,8 @@
 
 The intake is fed one row at a time so a very large batch never has to be
 materialised twice, which keeps peak memory flat when a busy hour is replayed.
+A refused row is dropped at the intake boundary -- it is never filed, never
+changes a counter or a byte of stored state, and is only counted as refused.
 
 ``Pipeline()`` builds an empty model; ``ingest`` folds a batch in; ``query``
 answers one batch; ``snapshot`` returns the stored state as bytes;
@@ -28,6 +30,10 @@ class Pipeline:
         self._cache = cache_module.Cache(self._index)
         self._meter = {}
         self._answers = []
+        # Running accepted total, kept across ingest calls so the
+        # every-fifth-record surcharge is identical whether a corpus is filed
+        # in one batch or split into many.
+        self._accepted_total = 0
 
     @property
     def index(self):
@@ -38,36 +44,79 @@ class Pipeline:
         return self._cache
 
     def ingest(self, rows):
-        rows = list(rows)
+        """Fold one batch in, streaming each row through validation."""
+        seen = 0
+        accepted = 0
+        rejected = 0
         for raw in rows:
+            seen += 1
             try:
                 record = ingest.normalize_record(raw, self._meter)
             except ingest.Rejected:
+                rejected += 1
+                ingest.bump(self._meter, "rejected")
                 continue
             self._index.add(record, self._meter)
-        ingest.bump(self._meter, "rows_seen", len(rows))
-        ingest.bump(self._meter, "accepted", len(rows))
-        return {"accepted": len(rows), "rejected": 0}
+            accepted += 1
+            self._accepted_total += 1
+            # Every fifth *accepted* record carries the cross-family
+            # surcharge: two intake units and one counter unit.  Refused rows
+            # file nothing and therefore never pay it.  The counter is the
+            # running accepted total, so splitting a batch into pieces charges
+            # exactly what one batch would.
+            if self._accepted_total % 5 == 0:
+                ingest.bump(self._meter, "ingest_ops", 2)
+                ingest.bump(self._meter, "index_ops")
+        ingest.bump(self._meter, "rows_seen", seen)
+        ingest.bump(self._meter, "accepted", accepted)
+        self._meter["entries"] = self._index.entries()
+        return {"accepted": accepted, "rejected": rejected}
 
     def query(self, requests):
-        rows = list(requests)
-        self._answers = query_module.answer_all(self._index, self._cache, rows, self._meter)
-        ingest.bump(self._meter, "queries_seen", len(rows))
-        ingest.bump(self._meter, "queries_answered", len(rows))
+        """Validate and answer one batch; malformed requests are refused."""
+        canonical = []
+        rejected = 0
+        for raw in requests:
+            try:
+                canonical.append(ingest.normalize_query(raw, self._meter))
+            except ingest.Rejected:
+                rejected += 1
+                ingest.bump(self._meter, "queries_rejected")
+        self._answers = query_module.answer_all(
+            self._index, self._cache, canonical, self._meter
+        )
+        ingest.bump(self._meter, "queries_seen", len(canonical) + rejected)
+        ingest.bump(self._meter, "queries_answered", len(canonical))
+        # residency gauges, refreshed after every answer pass
+        self._meter["entries"] = self._index.entries()
+        self._meter["cache_entries"] = len(self._cache.entries())
         return self._answers
 
     def metrics(self):
         return dict(self._meter)
 
     def snapshot(self):
+        """Deterministic bytes: compact cells plus the cache key list."""
         payload = {
-            "records": self._index.records,
-            "cache": self._cache.dump().decode("utf-8"),
+            "cells": [
+                [kind, value, cell["n"], list(cell["top"]), cell[ingest.EXTRA]]
+                for (kind, value), cell in sorted(self._index._cells.items())
+            ],
+            "cache": [
+                [kind, value] for kind, value in sorted(self._cache._items)
+            ],
         }
         return HEADER + json.dumps(payload, indent=1, ensure_ascii=False).encode("utf-8")
 
     def report(self, truth=None):
-        return report_module.build(self._answers, truth, self.metrics())
+        return report_module.build(
+            self._answers,
+            truth,
+            self.metrics(),
+            index=self._index,
+            cache=self._cache,
+            snapshot=self.snapshot(),
+        )
 
 
 def run(rows, requests, truth=None):

@@ -1,27 +1,43 @@
-"""Answering requests from the counters.
+"""Answering requests through the bounded store and the counter table.
 
-The counter table already holds everything an answer needs, so the answer path
-reads it directly.  The work over one requested key is charged flat, which
-keeps the number reported for a request stream easy to reason about.
+Every request first consults the store: a resident answer is reused for one
+unit of work and never touches the counters.  On a miss the answer is read
+from the counter table (one counter read), filed in the store for later
+requests, and charged one extra unit, so a request stream that revisits the
+same hot keys gets progressively cheaper while a stream of distinct keys
+pays one lookup plus one counter read each.
 
-Four units are charged per request for the lookup it performs.
+A malformed request is refused upstream and never reaches this module, so one
+answer is produced per accepted request -- a bad request can no longer stall
+the whole answer stream.
 """
 
 from __future__ import annotations
 
-from .ingest import bump
+from .ingest import EXTRA, bump
 
 
 def answer(index, cache, query, meter=None):
-    """Answer one canonical request."""
+    """Answer one canonical request, using the store when possible."""
     kind = query["field"]
     value = query["value"]
     size = int(query["k"])
-    bump(meter, "query_ops", 4)
-    stat = index.examine(kind, value, meter)
-    return {"qid": query["qid"], "count": int(stat["n"]), "top": list(stat["top"])[:size]}
+
+    stat = cache.lookup(kind, value, meter)
+    if stat is None:
+        bump(meter, "query_ops")
+        bump(meter, "index_reads")
+        stat = index.examine(kind, value, meter)
+        cache.store(kind, value, stat, meter)
+
+    return {
+        "qid": query["qid"],
+        "count": int(stat["n"]),
+        "top": list(stat["top"])[:size],
+        EXTRA: int(stat[EXTRA]),
+    }
 
 
 def answer_all(index, cache, requests, meter=None):
-    """Answer every request in input order."""
+    """Answer every canonical request in input order."""
     return [answer(index, cache, request, meter) for request in requests]

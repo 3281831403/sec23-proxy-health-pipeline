@@ -1,25 +1,56 @@
-"""Intake: split raw rows and raw requests into fields.
+"""Intake: split raw rows and raw requests into validated canonical fields.
 
-The collector upstream already drops most of the junk, so intake stays
-forgiving: a row is kept as soon as all seven names are present, and a number
-that does not parse becomes zero instead of costing the whole record.  Values
-are passed on as they arrived; downstream stages assume the documented names
-are there.
+A reader this strict refuses anything that cannot be answered about:
 
-One unit is charged for the mapping check, one per schema field, and one more
-per character of every text value.
+* a value of the wrong type (booleans are never numbers),
+* a name outside the documented vocabularies,
+* a number outside its documented range,
+* empty or whitespace-only text, text with embedded spaces,
+* a timestamp of zero or outside the documented window.
+
+Normalisation trims surrounding whitespace and lower-cases the text fields, so
+``" PX03 "`` and ``"px03"`` describe the same proxy.  Refusal raises
+:class:`Rejected` *before* anything is filed, so a refused row never leaves a
+partial record behind.
+
+Work is metered as the validation actually performs it: one unit for the
+mapping check, one per schema field inspected, plus one final unit when a row
+carries every documented field.  A refused row therefore only pays for the
+fields the reader reached; an accepted row pays a flat eight intake units, and
+the index stage adds its own bookkeeping on top.
 """
 
 from __future__ import annotations
 
+import re
+
 SCHEMA = ("hid", "ts", "proxy", "region", "grade", "probe", "fails")
 FAMILIES = ("proxy", "region", "grade", "window")
+QUERY_NAMES = ("qid", "field", "value", "k")
+EXTRA = "fails"
+
+REGIONS = ("us", "eu", "ap", "latam", "mea")
+GRADES = ("a", "b", "c", "d")
+PROBES = ("http", "https", "socks")
+WINDOWS = ("t0", "t1", "t2", "t3", "t4", "t5", "t6")
 
 MAX_K = 5
+MIN_TS = 1
+MAX_TS = 4102444800
+MIN_FAILS = 0
+MAX_FAILS = 12
+MAX_NAME_LEN = 32
+
+_PROXY_RE = re.compile(r"^px[0-9]{2}$")
+_WINDOW_RE = re.compile(r"^t[0-6]$")
+_REGION_SET = set(REGIONS)
+_GRADE_SET = set(GRADES)
+_PROBE_SET = set(PROBES)
+_WINDOW_SET = set(WINDOWS)
 
 
 class Rejected(ValueError):
-    """Raised when a raw row or a raw request cannot be split."""
+    """Raised when a raw row or a raw request cannot be validated."""
 
 
 def bump(meter, key, n=1):
@@ -28,40 +59,153 @@ def bump(meter, key, n=1):
         meter[key] = meter.get(key, 0) + n
 
 
+def _clean_text(value):
+    """Trim and lower-case a text value, refusing non-strings up front.
+
+    ``strip`` alone is used when the text is already lower-case so the common
+    (already-canonical) case does not allocate a second throwaway string.
+    """
+    if not isinstance(value, str):
+        raise Rejected("not-text")
+    value = value.strip()
+    if value.islower() or not value.isascii():
+        return value
+    return value.lower()
+
+
+def _bounded_int(value, low, high):
+    """Validate a genuine integer in ``[low, high]`` (booleans rejected)."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise Rejected("not-int")
+    if not low <= value <= high:
+        raise Rejected("out-of-range")
+    return value
+
+
 def normalize_record(raw, meter=None):
-    """Split one raw row into its documented names."""
+    """Validate one raw row and return its canonical record.
+
+    Raises :class:`Rejected` on the first rule that fails.  Metering follows
+    the inspection path: the mapping check plus one unit per field reached, so
+    a refused row only pays for the fields the reader got to.  When a missing
+    name ends the schema walk early the closing unit for the (truncated)
+    schema is still charged; a row that fails a *value* rule pays only for the
+    fields actually inspected.  An accepted row pays one mapping plus seven
+    field units: a flat eight.
+    """
+    bump(meter, "ingest_ops")  # mapping check
     if not isinstance(raw, dict):
-        bump(meter, "ingest_ops", len(SCHEMA))
         raise Rejected("not-a-mapping")
-    out = {}
-    for name in SCHEMA:
-        bump(meter, "ingest_ops")
-        if name not in raw:
-            raise Rejected("missing:" + name)
-        value = raw[name]
-        if isinstance(value, str):
-            bump(meter, "ingest_ops", len(value))
-            value = value.strip()
-        out[name] = value
-    return out
+
+    try:
+        bump(meter, "ingest_ops")  # hid
+        if "hid" not in raw:
+            raise Rejected("missing:hid")
+        hid = raw["hid"]
+        if not isinstance(hid, str):
+            raise Rejected("bad:hid-type")
+        hid = hid.strip()
+        if not hid or len(hid) > MAX_NAME_LEN or any(ch.isspace() for ch in hid):
+            raise Rejected("bad:hid")
+
+        bump(meter, "ingest_ops")  # ts
+        if "ts" not in raw:
+            raise Rejected("missing:ts")
+        ts = _bounded_int(raw["ts"], MIN_TS, MAX_TS)
+
+        bump(meter, "ingest_ops")  # proxy
+        if "proxy" not in raw:
+            raise Rejected("missing:proxy")
+        proxy = _clean_text(raw["proxy"])
+        if not proxy or len(proxy) > MAX_NAME_LEN or not _PROXY_RE.match(proxy):
+            raise Rejected("bad:proxy")
+
+        bump(meter, "ingest_ops")  # region
+        if "region" not in raw:
+            raise Rejected("missing:region")
+        region = _clean_text(raw["region"])
+        if region not in _REGION_SET:
+            raise Rejected("bad:region")
+
+        bump(meter, "ingest_ops")  # grade
+        if "grade" not in raw:
+            raise Rejected("missing:grade")
+        grade = _clean_text(raw["grade"])
+        if not grade or grade not in _GRADE_SET:
+            raise Rejected("bad:grade")
+
+        bump(meter, "ingest_ops")  # probe
+        if "probe" not in raw:
+            raise Rejected("missing:probe")
+        probe = _clean_text(raw["probe"])
+        if probe not in _PROBE_SET:
+            raise Rejected("bad:probe")
+
+        bump(meter, "ingest_ops")  # fails
+        if "fails" not in raw:
+            raise Rejected("missing:fails")
+        fails = _bounded_int(raw["fails"], MIN_FAILS, MAX_FAILS)
+    except Rejected as exc:
+        # A missing name truncates the schema walk, so its closing unit is
+        # charged here.  A value that fails a rule paid for its field already.
+        if str(exc).startswith("missing:"):
+            bump(meter, "ingest_ops")
+        raise
+
+    return {
+        "hid": hid,
+        "ts": ts,
+        "proxy": proxy,
+        "region": region,
+        "grade": grade,
+        "probe": probe,
+        "fails": fails,
+    }
 
 
 def normalize_query(raw, meter=None):
-    """Check that a raw request carries the four expected names."""
+    """Validate one raw request and return its canonical query."""
     if not isinstance(raw, dict):
         raise Rejected("not-a-mapping")
-    for name in ("qid", "field", "value", "k"):
+    for name in QUERY_NAMES:
         if name not in raw:
             raise Rejected("missing:" + name)
+
+    qid = raw["qid"]
+    if not isinstance(qid, str) or not qid.strip():
+        raise Rejected("bad:qid")
+    qid = qid.strip()
+
+    field = raw["field"]
+    if not isinstance(field, str):
+        raise Rejected("bad:field-type")
+    field = field.strip().lower()
+    if field not in FAMILIES:
+        raise Rejected("bad:field")
+
     value = raw["value"]
-    if isinstance(value, str):
-        bump(meter, "ingest_ops", len(value))
-        value = value.strip()
-    return {"qid": raw["qid"], "field": raw["field"], "value": value, "k": raw["k"]}
+    if not isinstance(value, str) or not value.strip():
+        raise Rejected("bad:value")
+    value = value.strip().lower()
+    if field == "proxy":
+        if not _PROXY_RE.match(value):
+            raise Rejected("bad:value")
+    elif field == "window":
+        if not _WINDOW_RE.match(value):
+            raise Rejected("bad:value")
+    elif field == "region":
+        if value not in _REGION_SET:
+            raise Rejected("bad:value")
+    elif field == "grade":
+        if value not in _GRADE_SET:
+            raise Rejected("bad:value")
+
+    k = _bounded_int(raw["k"], 1, MAX_K)
+    return {"qid": qid, "field": field, "value": value, "k": k}
 
 
 def ingest_batch(rows, meter=None):
-    """Keep every row that splits, in arrival order."""
+    """Partition rows into canonical records and refusal notes, in order."""
     accepted = []
     rejected = []
     for position, raw in enumerate(rows):
@@ -73,7 +217,7 @@ def ingest_batch(rows, meter=None):
 
 
 def query_batch(requests, meter=None):
-    """Keep every request that carries the four names."""
+    """Partition requests into canonical queries and refusal notes, in order."""
     accepted = []
     rejected = []
     for position, raw in enumerate(requests):

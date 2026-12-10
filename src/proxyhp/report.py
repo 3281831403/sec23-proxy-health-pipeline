@@ -1,15 +1,22 @@
 """Run summary.
 
 The summary is the only thing most operators look at, so it stays small and
-flat: the batch counters plus a digest of the answers.  It is rendered with a
-readable layout because it is pasted into hand-over tickets, and the wall clock
-reading is kept so a slow run can be spotted without extra tooling.
+flat.  It carries every batch counter, the answer quality against an optional
+truth table, the two residency gauges (counter cells and cached residents),
+the stored-state watermark in bytes and a digest of the answers.
+
+Everything here is deterministic.  The digest is computed over the answers
+sorted by request id, so the same corpus produces the same digest regardless
+of the order the requests happened to arrive in, and no wall-clock reading is
+emitted.
 """
 
 from __future__ import annotations
 
 import hashlib
-import time
+import json
+
+from .ingest import EXTRA
 
 FIELDS = (
     "rows_seen", "accepted", "rejected",
@@ -31,17 +38,65 @@ COUNTERS = (
 )
 
 
-def build(hits, truth=None, metrics=None):
-    """Collect the counters for a run."""
+def _quality(hits, truth):
+    """Return ``(correct, accuracy)`` over answers that carry a truth."""
+    if not truth:
+        return 0, 0.0
+    correct = 0
+    seen = 0
+    for hit in hits:
+        wanted = truth.get(hit["qid"])
+        if wanted is None:
+            continue
+        seen += 1
+        if (
+            int(hit["count"]) == int(wanted[0])
+            and list(hit["top"]) == list(wanted[1])
+            and hit[EXTRA] == wanted[2]
+        ):
+            correct += 1
+    return correct, (float(correct) / seen if seen else 0.0)
+
+
+def _digest(hits):
+    material = json.dumps(
+        sorted(
+            (hit["qid"], int(hit["count"]), list(hit["top"]), hit[EXTRA])
+            for hit in hits
+        ),
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()
+
+
+def build(hits, truth=None, metrics=None, index=None, cache=None, snapshot=b""):
+    """Collect the counters, quality gauges and residency gauges for a run."""
     metrics = metrics or {}
-    digest = hashlib.sha256(
-        "".join(hit["qid"] for hit in hits).encode("utf-8")
-    ).hexdigest()
-    return {
+    correct, accuracy = _quality(hits, truth)
+
+    def meter(key):
+        return int(metrics.get(key, 0))
+
+    summary = {
+        "rows_seen": meter("rows_seen"),
+        "accepted": meter("accepted"),
+        "rejected": meter("rejected"),
+        "queries_seen": meter("queries_seen"),
         "queries_answered": len(hits),
-        "rows_seen": int(metrics.get("rows_seen", 0)),
-        "accepted": int(metrics.get("accepted", 0)),
-        "digest": digest,
+        "queries_rejected": meter("queries_rejected"),
+        "correct": correct,
+        "accuracy": accuracy,
+        "ingest_ops": meter("ingest_ops"),
+        "index_ops": meter("index_ops"),
+        "query_ops": meter("query_ops"),
+        "index_reads": meter("index_reads"),
+        "cache_hits": meter("cache_hits"),
+        "cache_misses": meter("cache_misses"),
+        "entries": index.entries() if index is not None else 0,
+        "cache_entries": len(cache.entries()) if cache is not None else 0,
+        "digest": _digest(hits),
+        "bytes": len(snapshot),
         "version": 1,
-        "elapsed_ms": round(time.time() % 1000.0, 6),
     }
+    return summary
